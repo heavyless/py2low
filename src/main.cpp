@@ -13,15 +13,20 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 static void make_dir_one(const std::string& p) { _mkdir(p.c_str()); }
+static bool stdin_is_tty() { return _isatty(_fileno(stdin)) != 0; }
 #else
+#include <unistd.h>
 static void make_dir_one(const std::string& p) { mkdir(p.c_str(), 0755); }
+static bool stdin_is_tty() { return isatty(fileno(stdin)) != 0; }
 #endif
 
 static void usage() {
     std::fputs(
         "usage: py2low <file.py | -> [options]\n"
-        "       py2low -e \"<code>\" [options]\n\n"
+        "       py2low -e \"<code>\" [options]\n"
+        "       py2low                      (interactive mode)\n\n"
         "options:\n"
         "  -t <c|cpp|asm|all>   target output (default: all)\n"
         "  -o <path>            output directory (for all) or file (for single target)\n"
@@ -104,7 +109,149 @@ static bool write_file(const std::string& path, const std::string& data) {
     return w == data.size();
 }
 
+static bool read_line(std::string& out) {
+    out.clear();
+    int ch;
+    bool got = false;
+    while ((ch = std::fgetc(stdin)) != EOF) {
+        got = true;
+        if (ch == '\n') break;
+        if (ch != '\r') out.push_back(static_cast<char>(ch));
+    }
+    return got;
+}
+
+static std::string trim_quotes(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+static bool run_transpile(const std::string& src,
+                          const std::string& target,
+                          const std::string& base_dir,
+                          const std::string& stem,
+                          const std::string& out_path,
+                          bool to_stdout,
+                          AsmAbi abi,
+                          bool verbose_files) {
+    std::vector<Tok> toks;
+    LexError lerr;
+    if (!lex_source(src, toks, lerr)) {
+        std::fprintf(stderr, "lex error (%d:%d): %s\n", lerr.line, lerr.col, lerr.msg.c_str());
+        return false;
+    }
+
+    Program prog;
+    ParseError perr;
+    if (!parse_tokens(toks, prog, perr)) {
+        std::fprintf(stderr, "parse error (%d:%d): %s\n", perr.line, perr.col, perr.msg.c_str());
+        return false;
+    }
+
+    SemaInfo sema;
+    analyze_program(prog, sema);
+
+    bool do_c = (target == "c" || target == "all");
+    bool do_cpp = (target == "cpp" || target == "all");
+    bool do_asm = (target == "asm" || target == "all");
+
+    auto emit_one = [&](const char* label, const char* ext, const std::string& code) -> bool {
+        if (to_stdout) {
+            if (target == "all") std::printf("/* ===== %s ===== */\n", label);
+            std::fwrite(code.data(), 1, code.size(), stdout);
+            if (target == "all") std::putchar('\n');
+            return true;
+        }
+        std::string dst;
+        if (out_path.empty()) {
+            dst = path_join(base_dir, stem + ext);
+        } else if (target == "all" || is_dir_path(out_path)) {
+            dst = path_join(out_path, stem + ext);
+        } else {
+            dst = out_path;
+        }
+        if (!write_file(dst, code)) {
+            std::fprintf(stderr, "py2low: failed to write '%s'\n", dst.c_str());
+            return false;
+        }
+        if (verbose_files) std::printf("  wrote %s\n", dst.c_str());
+        return true;
+    };
+
+    if (do_c && !emit_one("C", ".c", emit_c(prog, sema))) return false;
+    if (do_cpp && !emit_one("C++", ".cpp", emit_cpp(prog, sema))) return false;
+    if (do_asm && !emit_one("x86-64 ASM", ".asm", emit_asm(prog, sema, abi))) return false;
+    return true;
+}
+
+static int run_interactive() {
+    std::fputs(
+        "py2low (Python -> C / C++ / x86-64 NASM)\n"
+        "Drag a .py file here and press Enter, type 'code' to paste Python, or 'q' to quit.\n\n",
+        stdout
+    );
+    std::string line;
+    while (true) {
+        std::fputs("file.py (or 'code' / 'q')> ", stdout);
+        std::fflush(stdout);
+        if (!read_line(line)) break;
+        std::string cmd = trim_quotes(line);
+        if (cmd.empty()) continue;
+        if (cmd == "q" || cmd == "quit" || cmd == "exit") break;
+
+        std::string src;
+        std::string stem = "out";
+        std::string base_dir = ".";
+        bool to_stdout = false;
+
+        if (cmd == "code") {
+            std::fputs("Enter Python code (type END on its own line to finish):\n", stdout);
+            std::string cl;
+            while (read_line(cl)) {
+                if (cl == "END") break;
+                src += cl;
+                src.push_back('\n');
+            }
+            to_stdout = true;
+        } else {
+            if (!read_file(cmd, src)) {
+                std::fprintf(stderr, "cannot read '%s'\n\n", cmd.c_str());
+                continue;
+            }
+            stem = path_stem(cmd);
+            base_dir = path_dir(cmd);
+        }
+
+        std::fputs("target [all/c/cpp/asm] (default: all)> ", stdout);
+        std::fflush(stdout);
+        std::string target = "all";
+        if (read_line(line)) {
+            std::string t = trim_quotes(line);
+            if (!t.empty()) target = t;
+        }
+        if (target != "c" && target != "cpp" && target != "asm" && target != "all") {
+            std::fprintf(stderr, "unknown target '%s'\n\n", target.c_str());
+            continue;
+        }
+
+        if (run_transpile(src, target, base_dir, stem, "", to_stdout, AsmAbi::Win64, !to_stdout)) {
+            std::fputs("done.\n\n", stdout);
+        } else {
+            std::fputs("\n", stdout);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 1 && stdin_is_tty()) {
+        return run_interactive();
+    }
+
     std::string input_path;
     std::string inline_code;
     std::string target = "all";
@@ -168,52 +315,5 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<Tok> toks;
-    LexError lerr;
-    if (!lex_source(src, toks, lerr)) {
-        std::fprintf(stderr, "lex error (%d:%d): %s\n", lerr.line, lerr.col, lerr.msg.c_str());
-        return 1;
-    }
-
-    Program prog;
-    ParseError perr;
-    if (!parse_tokens(toks, prog, perr)) {
-        std::fprintf(stderr, "parse error (%d:%d): %s\n", perr.line, perr.col, perr.msg.c_str());
-        return 1;
-    }
-
-    SemaInfo sema;
-    analyze_program(prog, sema);
-
-    bool do_c = (target == "c" || target == "all");
-    bool do_cpp = (target == "cpp" || target == "all");
-    bool do_asm = (target == "asm" || target == "all");
-
-    auto emit_one = [&](const char* label, const char* ext, const std::string& code) -> bool {
-        if (to_stdout) {
-            if (target == "all") std::printf("/* ===== %s ===== */\n", label);
-            std::fwrite(code.data(), 1, code.size(), stdout);
-            if (target == "all") std::putchar('\n');
-            return true;
-        }
-        std::string dst;
-        if (out_path.empty()) {
-            dst = path_join(base_dir, stem + ext);
-        } else if (target == "all" || is_dir_path(out_path)) {
-            dst = path_join(out_path, stem + ext);
-        } else {
-            dst = out_path;
-        }
-        if (!write_file(dst, code)) {
-            std::fprintf(stderr, "py2low: failed to write '%s'\n", dst.c_str());
-            return false;
-        }
-        return true;
-    };
-
-    if (do_c && !emit_one("C", ".c", emit_c(prog, sema))) return 1;
-    if (do_cpp && !emit_one("C++", ".cpp", emit_cpp(prog, sema))) return 1;
-    if (do_asm && !emit_one("x86-64 ASM", ".asm", emit_asm(prog, sema, abi))) return 1;
-
-    return 0;
+    return run_transpile(src, target, base_dir, stem, out_path, to_stdout, abi, false) ? 0 : 1;
 }
